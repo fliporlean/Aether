@@ -1,0 +1,71 @@
+name: update-to-252
+
+# Runs entirely on GitHub. Rebases this fork onto patterniha's v2.5.2 source
+# while keeping the nway files and the android-fast workflow, then pushes to main.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Save nway + workflows from current main
+        run: |
+          mkdir -p /tmp/keep/src /tmp/keep/wf
+          cp aether/src/nway.rs            /tmp/keep/src/
+          cp aether/src/nway_psiphon.rs    /tmp/keep/src/
+          cp .github/workflows/android-fast.yml   /tmp/keep/wf/
+          cp .github/workflows/update-to-252.yml  /tmp/keep/wf/
+
+      - name: Take patterniha v2.5.2 as the new base
+        run: |
+          git remote add patterniha https://github.com/patterniha/Aether
+          git fetch --no-tags patterniha refs/tags/v2.5.2:refs/tags/v2.5.2
+          git reset --hard v2.5.2
+
+      - name: Re-apply nway + workflows
+        run: |
+          cp /tmp/keep/src/nway.rs          aether/src/nway.rs
+          cp /tmp/keep/src/nway_psiphon.rs  aether/src/nway_psiphon.rs
+          mkdir -p .github/workflows
+          cp /tmp/keep/wf/android-fast.yml   .github/workflows/android-fast.yml
+          cp /tmp/keep/wf/update-to-252.yml  .github/workflows/update-to-252.yml
+
+      - name: Patch lib.rs with the two nway hooks
+        run: |
+          cat > /tmp/patch.py <<'PYEOF'
+          p = "aether/src/lib.rs"
+          s = open(p, encoding="utf-8").read()
+          a = "pub mod noize;\n"
+          assert s.count(a) == 1, "mod anchor not found/unique"
+          s = s.replace(a, a + "pub mod nway;\npub mod nway_psiphon;\n", 1)
+          h = "    if cli::parse_args(args)? == cli::Parsed::Done {\n        return Ok(());\n    }\n"
+          assert s.count(h) == 1, "hook anchor not found/unique"
+          add = (
+          "\n"
+          "    // Phase B: open the encrypted ALFA config (if any) and set AETHER_* here, AFTER parse_args,\n"
+          "    // so the backend's shape wins over a ladder rung's flags (parse_args set those just above).\n"
+          "    // No-op unless AETHER_ENC_BLOB is set, so a normal launch is unaffected.\n"
+          "    nway::apply_encrypted_config();\n"
+          )
+          s = s.replace(h, h + add, 1)
+          open(p, "w", encoding="utf-8").write(s)
+          print("lib.rs patched")
+          PYEOF
+          python3 /tmp/patch.py
+
+      - name: Commit and push to main
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Update core to 2.5.2 (keep nway + android-fast)"
+          git push origin HEAD:main --force
