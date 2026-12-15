@@ -1,7 +1,8 @@
 name: update-to-252
 
-# Runs entirely on GitHub. Rebases this fork onto patterniha's v2.5.2 source
-# while keeping the nway files and the android-fast workflow, then pushes to main.
+# Runs entirely on GitHub. Brings patterniha's v2.5.2 source into this fork as a
+# SINGLE new commit on top of current main, keeps the nway files, and leaves
+# .github/ exactly as it is (so GITHUB_TOKEN never has to write workflow files).
 on:
   workflow_dispatch:
 
@@ -17,30 +18,25 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Save nway + workflows from current main
+      - name: Save nway files from current main
         run: |
-          mkdir -p /tmp/keep/src /tmp/keep/wf
-          cp aether/src/nway.rs            /tmp/keep/src/
-          cp aether/src/nway_psiphon.rs    /tmp/keep/src/
-          cp .github/workflows/android-fast.yml   /tmp/keep/wf/
-          cp .github/workflows/update-to-252.yml  /tmp/keep/wf/
+          mkdir -p /tmp/keep
+          cp aether/src/nway.rs         /tmp/keep/nway.rs
+          cp aether/src/nway_psiphon.rs /tmp/keep/nway_psiphon.rs
 
-      - name: Take patterniha v2.5.2 as the new base
+      - name: Load v2.5.2 source but keep our .github untouched
         run: |
           git remote add patterniha https://github.com/patterniha/Aether
           git fetch --no-tags patterniha refs/tags/v2.5.2:refs/tags/v2.5.2
-          git reset --hard v2.5.2
+          git read-tree -u --reset v2.5.2
+          git rm -r --cached --quiet .github
+          rm -rf .github
+          git checkout HEAD -- .github
 
-      - name: Re-apply nway + workflows
+      - name: Re-apply nway + patch lib.rs
         run: |
-          cp /tmp/keep/src/nway.rs          aether/src/nway.rs
-          cp /tmp/keep/src/nway_psiphon.rs  aether/src/nway_psiphon.rs
-          mkdir -p .github/workflows
-          cp /tmp/keep/wf/android-fast.yml   .github/workflows/android-fast.yml
-          cp /tmp/keep/wf/update-to-252.yml  .github/workflows/update-to-252.yml
-
-      - name: Patch lib.rs with the two nway hooks
-        run: |
+          cp /tmp/keep/nway.rs         aether/src/nway.rs
+          cp /tmp/keep/nway_psiphon.rs aether/src/nway_psiphon.rs
           cat > /tmp/patch.py <<'PYEOF'
           p = "aether/src/lib.rs"
           s = open(p, encoding="utf-8").read()
@@ -67,5 +63,5 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Update core to 2.5.2 (keep nway + android-fast)"
-          git push origin HEAD:main --force
+          git commit -m "Update core to 2.5.2 (keep nway)"
+          git push origin HEAD:main
