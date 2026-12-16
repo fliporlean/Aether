@@ -274,6 +274,9 @@ fn apply_aether(val: &serde_json::Value) -> Result<usize, String> {
                 if !extra.is_empty() {
                     crate::cli::parse_args(extra).map_err(|e| format!("{e}"))?;
                 }
+                // ===== CONFIG TRANSPORT ON EVERY RUNG (added) =====
+                settle_transport(carrier_is_h2(&pairs));
+                // ===== END CONFIG TRANSPORT ON EVERY RUNG =====
                 Ok(n)
             } else if low.starts_with("--") || low.starts_with("aether ") || low == "aether" {
                 parse_raw_command(t)
@@ -294,6 +297,9 @@ fn apply_aether(val: &serde_json::Value) -> Result<usize, String> {
                 pairs.push((k.clone(), val));
             }
             flush(&pairs);
+            // ===== CONFIG TRANSPORT ON EVERY RUNG (added) =====
+            settle_transport(carrier_is_h2(&pairs));
+            // ===== END CONFIG TRANSPORT ON EVERY RUNG =====
             Ok(pairs.len())
         }
         _ => Err("'aether' must be a string (link) or an object (flat map)".to_string()),
@@ -305,6 +311,38 @@ fn flush(pairs: &[(String, String)]) {
         std::env::set_var(k, v);
     }
 }
+
+// ===== CONFIG TRANSPORT ON EVERY RUNG (added) =====
+// The carrier of the tunnel - HTTP/2 or HTTP/3 - is the config's to choose on
+// every rung of the module's ladder, not only on the first.
+//
+// Each ladder rung carries --h2 on its command line. Since 2.5.x a
+// command-line word is kept in the settings table, and the table is read
+// before the environment, where a link's values go. So an HTTP/3 config was
+// HTTP/3 on the one run launched with no words of the module's, and HTTP/2 on
+// every rung after it.
+//
+// The config's carrier is therefore written to the table, after the rung's
+// words, where it stands: "1" for HTTP/2, "0" for HTTP/3. A config that names
+// no carrier means HTTP/3, as it does on the first run. Everything else a
+// rung varies - pinned edge, scan, address family, fragment - is left to it.
+fn settle_transport(h2: bool) {
+    crate::settings::set("AETHER_MASQUE_HTTP2", if h2 { "1" } else { "0" });
+}
+
+// The same spellings the core takes for "on" (masque_h2::enabled).
+fn carrier_is_h2(pairs: &[(String, String)]) -> bool {
+    pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "AETHER_MASQUE_HTTP2")
+        .map(|(_, v)| {
+            let v = v.trim().to_lowercase();
+            v == "1" || v == "true" || v == "h2" || v == "yes" || v == "on"
+        })
+        .unwrap_or(false)
+}
+// ===== END CONFIG TRANSPORT ON EVERY RUNG =====
 
 // =============================================================================
 //  the aether:// link  (a 1:1 port of AetherLink.parse)
@@ -563,7 +601,20 @@ fn parse_raw_command(s: &str) -> Result<usize, String> {
         }
     }
     let n = tokens.len();
+    // ===== CONFIG TRANSPORT ON EVERY RUNG (added) =====
+    // A command line that names its carrier has already put it in the table
+    // by the parse below, after the rung's own words, so it stands. One that
+    // names none means HTTP/3, the core's default, and says so here.
+    let names_carrier = tokens
+        .iter()
+        .any(|t| matches!(t.as_str(), "--h2" | "--http2" | "--h3" | "--quic"));
+    // ===== END CONFIG TRANSPORT ON EVERY RUNG =====
     crate::cli::parse_args(tokens).map_err(|e| format!("{e}"))?;
+    // ===== CONFIG TRANSPORT ON EVERY RUNG (added) =====
+    if !names_carrier {
+        settle_transport(false);
+    }
+    // ===== END CONFIG TRANSPORT ON EVERY RUNG =====
     Ok(n)
 }
 
