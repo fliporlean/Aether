@@ -1,0 +1,65 @@
+name: tun-android
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "hev-socks5-tunnel tag"
+        required: true
+        default: "2.21.0"
+      platform:
+        description: "APP_PLATFORM (the lowest Android the .so must load on)"
+        required: true
+        default: "android-21"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Source (upstream tag, with submodules)
+        run: |
+          git clone --recursive --depth 1 --shallow-submodules \
+            -b "${{ inputs.tag }}" https://github.com/heiher/hev-socks5-tunnel src
+          git -C src log -1 --format='%h %s'
+
+      - name: Install Android NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27d
+
+      - name: Build libhev-socks5-tunnel.so
+        working-directory: src
+        run: |
+          ln -sf . jni
+          "${{ steps.ndk.outputs.ndk-path }}/ndk-build" -j"$(nproc)" \
+            APP_MODULES=hev-socks5-tunnel \
+            APP_ABI="arm64-v8a armeabi-v7a" \
+            APP_PLATFORM="${{ inputs.platform }}"
+
+      - name: Check what was built
+        working-directory: src
+        run: |
+          for abi in arm64-v8a armeabi-v7a; do
+            f="libs/$abi/libhev-socks5-tunnel.so"
+            test -s "$f"
+            # the JNI class the library binds to
+            strings -a "$f" | grep -q 'hev/htproxy/TProxyService'
+            # present from 2.21.0 on
+            strings -a "$f" | grep -q 'udp-new-timeout'
+            # native ELF TLS only loads on Android 10+; a build for older
+            # devices must not carry a TLS segment
+            if readelf -lW "$f" | awk '{print $1}' | grep -qx TLS; then
+              echo "$f has an ELF TLS segment"; exit 1
+            fi
+            echo "$abi  $(stat -c %s "$f") bytes  sha256 $(sha256sum "$f" | cut -d' ' -f1)"
+          done
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: tun-${{ inputs.tag }}
+          path: |
+            src/libs/arm64-v8a/libhev-socks5-tunnel.so
+            src/libs/armeabi-v7a/libhev-socks5-tunnel.so
+          if-no-files-found: error
