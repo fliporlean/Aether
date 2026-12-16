@@ -22,6 +22,7 @@ pub mod nat64;
 pub mod netstack;
 pub mod noize;
 pub mod nway;
+pub mod nway_link;
 pub mod nway_psiphon;
 pub mod opener;
 pub mod prober;
