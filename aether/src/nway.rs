@@ -256,9 +256,25 @@ fn apply_aether(val: &serde_json::Value) -> Result<usize, String> {
             let t = s.trim();
             let low = t.to_lowercase();
             if low.starts_with(SCHEME) {
-                let pairs = parse_link(t)?;
+                // let pairs = parse_link(t)?;
+                // flush(&pairs);
+                // Ok(pairs.len())
+                //
+                // The 2.5.2 vocabulary lives in nway_link. prepare() takes the
+                // parameters that file owns out of the link and settles the
+                // protocol before parse_link reads either; complete() returns
+                // what the line is still missing, as command-line words, and
+                // the core's own parser turns those into settings. Nothing is
+                // set until every step has succeeded.
+                let (rewritten, plan) = crate::nway_link::prepare(t);
+                let mut pairs = parse_link(&rewritten)?;
+                let extra = crate::nway_link::complete(&plan, &mut pairs)?;
                 flush(&pairs);
-                Ok(pairs.len())
+                let n = pairs.len() + extra.len();
+                if !extra.is_empty() {
+                    crate::cli::parse_args(extra).map_err(|e| format!("{e}"))?;
+                }
+                Ok(n)
             } else if low.starts_with("--") || low.starts_with("aether ") || low == "aether" {
                 parse_raw_command(t)
             } else {
