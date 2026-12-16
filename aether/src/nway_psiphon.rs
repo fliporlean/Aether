@@ -143,7 +143,19 @@ fn is_chain(pos: &str) -> bool {
 fn chain_bind_swap() -> usize {
     // If a psiphon bind was already chosen (the Java path sets one; the secure
     // path does not), leave it - do not fight an explicit choice.
-    if std::env::var("AETHER_PSIPHON_BIND")
+    // ===== 2.5.x SETTINGS TABLE (changed) =====
+    // Since 2.5.x a command-line flag no longer lands in the process
+    // environment: cli::parse_args keeps it in crate::settings, and every
+    // reader goes through crate::settings::var, which looks there first and
+    // at the environment second. The module's --bind is such a flag, so
+    // std::env::var("AETHER_SOCKS") came back empty here, this function
+    // returned 0, and nothing was swapped: aether kept the dialed port and
+    // psiphon came up on its default port that nothing reads.
+    //
+    // Read where the core reads. The environment is still the fallback inside
+    // settings::var, so a launch that sets these by env behaves as before.
+    // if std::env::var("AETHER_PSIPHON_BIND")
+    if crate::settings::var("AETHER_PSIPHON_BIND")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
     {
@@ -151,10 +163,12 @@ fn chain_bind_swap() -> usize {
     }
     // The port the module dials. Without an explicit --bind there is nothing to
     // swap onto, so leave aether on its defaults.
-    let socks = match std::env::var("AETHER_SOCKS") {
+    // let socks = match std::env::var("AETHER_SOCKS") {
+    let socks = match crate::settings::var("AETHER_SOCKS") {
         Ok(s) if !s.trim().is_empty() => s.trim().to_string(),
         _ => return 0,
     };
+    // ===== END 2.5.x SETTINGS TABLE =====
     let (host, port) = match split_host_port(&socks) {
         Some(hp) => hp,
         None => return 0,
@@ -162,8 +176,15 @@ fn chain_bind_swap() -> usize {
     // Where masque moves to. Beside the dialed port, never equal to it.
     let inner = if port >= 65535 { port - 1 } else { port + 1 };
 
-    std::env::set_var("AETHER_PSIPHON_BIND", format!("{host}:{port}"));
-    std::env::set_var("AETHER_SOCKS", format!("{host}:{inner}"));
+    // ===== 2.5.x SETTINGS TABLE (changed) =====
+    // Written to the same table, and for the same reason: the module's --bind
+    // sits there, and a value in the table wins over the environment. Set in
+    // the environment alone, the swap would be read back as the old port.
+    // std::env::set_var("AETHER_PSIPHON_BIND", format!("{host}:{port}"));
+    // std::env::set_var("AETHER_SOCKS", format!("{host}:{inner}"));
+    crate::settings::set("AETHER_PSIPHON_BIND", format!("{host}:{port}"));
+    crate::settings::set("AETHER_SOCKS", format!("{host}:{inner}"));
+    // ===== END 2.5.x SETTINGS TABLE =====
     2
 }
 
