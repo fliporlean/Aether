@@ -321,7 +321,11 @@ pub(crate) async fn run_masque(
             }
         };
         strikes.ended(started.elapsed());
-        if forced.is_some() {
+        // if forced.is_some() {
+        // (changed) A try that ended because a soft handshake proxy was set aside says nothing
+        // about the opener, so it does not turn it: the direct try that follows starts exactly
+        // as a run without the proxy would.
+        if forced.is_some() && !crate::handoff::set_aside_just_now() {
             reconsider_opener(&ended, started.elapsed());
         }
         if matches!(ended, Err(AetherError::ExitLocation(_))) {

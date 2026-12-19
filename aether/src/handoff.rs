@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -148,10 +148,47 @@ fn parse(value: &str) -> std::result::Result<Option<Via>, HandoffError> {
 }
 
 pub(crate) fn via() -> Option<Via> {
+    // ===== SOFT HANDSHAKE PROXY (added) =====
+    // A soft proxy that did not complete its handshake is set aside for the rest of the run.
+    if GIVEN_UP.load(Ordering::Relaxed) {
+        return None;
+    }
+    // ===== END SOFT HANDSHAKE PROXY =====
     parse(&crate::settings::var("AETHER_HANDSHAKE_VIA").unwrap_or_default())
         .ok()
         .flatten()
 }
+
+// ===== SOFT HANDSHAKE PROXY (added) =====
+// --handshake-via is strict: when the helper fails, the tunnel fails and tries the helper again.
+// That is right for a line typed by hand. An app's config wants the other thing: the proxy is an
+// extra, and a run it cannot serve must still connect, straight to the gateway.
+//
+// AETHER_HANDSHAKE_PROXY_LIMIT, which only nway_hshake sets, asks for that. With it, a handshake
+// through the proxy that has not moved onto this line within that many seconds is dropped, the
+// proxy is set aside until the process ends, and the reconnect that follows goes direct. Without
+// it nothing here changes.
+static GIVEN_UP: AtomicBool = AtomicBool::new(false);
+static JUST_GIVEN_UP: AtomicBool = AtomicBool::new(false);
+static MOVED: AtomicBool = AtomicBool::new(false);
+
+/// True once, right after a soft proxy was set aside: the try that just ended failed because of
+/// the proxy, not because of the gateway or the opener, and says nothing about either.
+pub(crate) fn set_aside_just_now() -> bool {
+    JUST_GIVEN_UP.swap(false, Ordering::Relaxed)
+}
+
+fn soft_limit(via: &Via) -> Option<Duration> {
+    if !matches!(via, Via::Proxy(_)) {
+        return None;
+    }
+    crate::settings::var("AETHER_HANDSHAKE_PROXY_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+}
+// ===== END SOFT HANDSHAKE PROXY =====
 
 pub(crate) fn enabled_for_hop(outer_hop: bool) -> bool {
     outer_hop && via().is_some()
@@ -175,9 +212,13 @@ pub(crate) fn check_setting() -> Result<()> {
         return Err(HandoffError::NeedsHttp3.into());
     }
     match &via {
-        Via::Proxy(_) if crate::upstream::configured().is_some() => {
-            return Err(HandoffError::ProxyWithUpstream.into());
-        }
+        // Via::Proxy(_) if crate::upstream::configured().is_some() => {
+        //     return Err(HandoffError::ProxyWithUpstream.into());
+        // }
+        // ===== HANDSHAKE PROXY THROUGH THE UPSTREAM (changed) =====
+        // The two combine now: the helper is dialled through the upstream (helper_upstream),
+        // so nothing goes around it and there is nothing left to refuse.
+        // ===== END HANDSHAKE PROXY THROUGH THE UPSTREAM =====
         Via::Region(_) if crate::psiphon::binary().is_none() => {
             return Err(HandoffError::NoPsiphon(crate::psiphon::install_hint()).into());
         }
@@ -257,6 +298,9 @@ static BEFORE_THE_MOVE: AtomicU32 = AtomicU32::new(0);
 static LAST_BOOTSTRAP: Mutex<Option<SocketAddr>> = Mutex::new(None);
 
 pub(crate) fn forget() {
+    GIVEN_UP.store(false, Ordering::Relaxed); // (added) soft handshake proxy
+    JUST_GIVEN_UP.store(false, Ordering::Relaxed); // (added) soft handshake proxy
+    MOVED.store(false, Ordering::Relaxed); // (added) soft handshake proxy
     FAILURES.store(0, Ordering::Relaxed);
     BEFORE_THE_MOVE.store(0, Ordering::Relaxed);
     *LAST_BOOTSTRAP.lock() = None;
@@ -660,7 +704,16 @@ async fn open_region_helper(cfg: &TunnelConfig, region: &str) -> Result<Helper> 
 
 async fn helper_upstream(cfg: &TunnelConfig, via: &Via) -> Result<Upstream> {
     match via {
-        Via::Proxy(raw) => Upstream::parse(raw),
+        // Via::Proxy(raw) => Upstream::parse(raw),
+        // ===== HANDSHAKE PROXY THROUGH THE UPSTREAM (changed) =====
+        // Where AETHER_UPSTREAM is set, the helper is reached through it. This is not inside a
+        // `through` scope, so configured() is the setting itself.
+        Via::Proxy(raw) => {
+            let mut helper = Upstream::parse(raw)?;
+            helper.outer = crate::upstream::configured().map(Box::new);
+            Ok(helper)
+        }
+        // ===== END HANDSHAKE PROXY THROUGH THE UPSTREAM =====
         Via::Region(region) => {
             let mut held = helper_slot().lock().await;
             if let Some(helper) = held.as_mut() {
@@ -919,17 +972,65 @@ pub(crate) async fn run(
     }
     wait_before_retry(&via).await;
     let mut migrated = false;
-    let outcome = match open_bootstrap_h2(&cfg, &via).await {
-        Ok(h2) => {
-            if cfg.ech_config_list.is_some() {
-                if let Some(fresh) = tls::session_ech() {
-                    cfg.ech_config_list = Some(fresh);
+    // let outcome = match open_bootstrap_h2(&cfg, &via).await {
+    //     Ok(h2) => {
+    //         if cfg.ech_config_list.is_some() {
+    //             if let Some(fresh) = tls::session_ech() {
+    //                 cfg.ech_config_list = Some(fresh);
+    //             }
+    //         }
+    //         run_with_bootstrap(cfg, internals, addr_tx, ready_tx, h2, &mut migrated).await
+    //     }
+    //     Err(e) => Err(e),
+    // };
+    // ===== SOFT HANDSHAKE PROXY (changed) =====
+    // The same work as the lines above, with a clock beside it when the proxy is soft. The
+    // clock only matters until the connection has moved onto this line; after that the work
+    // is the tunnel itself and runs for as long as the tunnel does.
+    let soft = soft_limit(&via);
+    MOVED.store(false, Ordering::Relaxed);
+    let outcome = {
+        let work = async {
+            match open_bootstrap_h2(&cfg, &via).await {
+                Ok(h2) => {
+                    if cfg.ech_config_list.is_some() {
+                        if let Some(fresh) = tls::session_ech() {
+                            cfg.ech_config_list = Some(fresh);
+                        }
+                    }
+                    run_with_bootstrap(cfg, internals, addr_tx, ready_tx, h2, &mut migrated).await
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match soft {
+            None => work.await,
+            Some(limit) => {
+                tokio::pin!(work);
+                tokio::select! {
+                    result = &mut work => result,
+                    _ = tokio::time::sleep(limit) => {
+                        if MOVED.load(Ordering::Relaxed) {
+                            work.await
+                        } else {
+                            Err(AetherError::Masque(format!(
+                                "handoff: the handshake through the proxy took longer than {}s",
+                                limit.as_secs()
+                            )))
+                        }
+                    }
                 }
             }
-            run_with_bootstrap(cfg, internals, addr_tx, ready_tx, h2, &mut migrated).await
         }
-        Err(e) => Err(e),
     };
+    if soft.is_some() && !migrated {
+        GIVEN_UP.store(true, Ordering::Relaxed);
+        JUST_GIVEN_UP.store(true, Ordering::Relaxed);
+        log::warn!(
+            "[-] [handoff] the handshake through the proxy did not complete; the proxy is set aside and this run goes on without it"
+        );
+    }
+    // ===== END SOFT HANDSHAKE PROXY =====
     if !migrated {
         FAILURES.fetch_add(1, Ordering::Relaxed);
     }
@@ -1321,6 +1422,7 @@ async fn run_with_bootstrap(
     h2.close_gracefully().await;
 
     *migrated = true;
+    MOVED.store(true, Ordering::Relaxed); // (added) soft handshake proxy: the clock stops here
     BEFORE_THE_MOVE.store(FAILURES.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     quic::log_or_debug(
         quiet,

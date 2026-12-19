@@ -247,7 +247,13 @@ fn apply_json(plain: &str) -> Result<usize, String> {
     // aether first, then psiphon LAST, so the backend's top-level psiphon
     // decision overrides any `psiphon=` carried inside the aether link.
     let n_aether = apply_aether(aether)?;
-    Ok(n_aether + crate::nway_psiphon::apply_psiphon(obj))
+    // Ok(n_aether + crate::nway_psiphon::apply_psiphon(obj))
+    // ===== HANDSHAKE PROXY (changed) =====
+    // The `hshake_proxy` field is only kept here. nway_hshake::settle() tests the
+    // proxy later, once the logger is up, and turns the feature on if it passes.
+    let n_psiphon = crate::nway_psiphon::apply_psiphon(obj);
+    Ok(n_aether + n_psiphon + crate::nway_hshake::remember(obj))
+    // ===== END HANDSHAKE PROXY =====
 }
 
 fn apply_aether(val: &serde_json::Value) -> Result<usize, String> {

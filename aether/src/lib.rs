@@ -22,6 +22,7 @@ pub mod nat64;
 pub mod netstack;
 pub mod noize;
 pub mod nway;
+pub mod nway_hshake;
 pub mod nway_link;
 pub mod nway_psiphon;
 pub mod opener;
@@ -115,6 +116,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
     opener::current()?;
     account::check_api_settings()?;
     upstream::check_setting()?;
+    // (added) The config's handshake proxy, if it named one: tested here, after the upstream is
+    // known to be usable and before the handshake setting is checked. A no-op without the field.
+    nway_hshake::settle().await;
     handoff::check_setting()?;
     nat64::check_setting()?;
     account::forget_api_ech();

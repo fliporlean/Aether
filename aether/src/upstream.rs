@@ -93,6 +93,13 @@ pub struct Upstream {
     pub port: u16,
     pub user: Option<String>,
     pub password: Option<String>,
+    // ===== HANDSHAKE PROXY THROUGH THE UPSTREAM (added) =====
+    /// A proxy this one is reached through, or none. Only the helper of --handshake-via carries
+    /// one: where AETHER_UPSTREAM is set, the helper is dialled through it instead of around it,
+    /// so every connection of the process still leaves by the upstream. Every other Upstream has
+    /// none and dials as it always did.
+    pub outer: Option<Box<Upstream>>,
+    // ===== END HANDSHAKE PROXY THROUGH THE UPSTREAM =====
 }
 
 impl std::fmt::Debug for Upstream {
@@ -275,6 +282,7 @@ impl Upstream {
             port,
             user,
             password,
+            outer: None, // (added) see the field
         })
     }
 
@@ -377,7 +385,15 @@ impl Upstream {
     /// to `authority` of an http one.
     async fn open(&self, socks_request: Vec<u8>, authority: &str) -> Result<TcpStream> {
         let attempt = async {
-            let mut stream = crate::egress::tcp_connect_host(&self.host, self.port).await?;
+            // let mut stream = crate::egress::tcp_connect_host(&self.host, self.port).await?;
+            // ===== HANDSHAKE PROXY THROUGH THE UPSTREAM (changed) =====
+            // With an outer proxy, this one is reached through it. Without one - every
+            // Upstream but the helper of --handshake-via - the line above is what runs.
+            let mut stream = match &self.outer {
+                Some(outer) => Box::pin(outer.connect_host(&self.host, self.port)).await?,
+                None => crate::egress::tcp_connect_host(&self.host, self.port).await?,
+            };
+            // ===== END HANDSHAKE PROXY THROUGH THE UPSTREAM =====
             let _ = stream.set_nodelay(true);
 
             match self.kind {
