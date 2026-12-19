@@ -26,6 +26,14 @@
 //!     "as written"). A ladder rung has a few seconds and names its own shape;
 //!     the proxy is not tried there, so the ladder is the direct route.
 //!
+//! THE HIDDEN RUNG
+//!
+//! When the run "as written" passed the proxy's test and still did not connect,
+//! the launcher starts one more run with AETHER_HSHAKE_RUNG=1 in its
+//! environment and no words of its own. That run is the config again, through
+//! the proxy again, except that the config's gateway is put aside and the scan
+//! chooses one. Without the proxy field the launcher never starts it.
+//!
 //! --upstream is not touched. Where one is set (Android: Xray's loopback
 //! inbound), the proxy is reached THROUGH it, so nothing leaves around it.
 //!
@@ -49,11 +57,106 @@ use crate::upstream::Upstream;
 /// How long the proxy has to pass its test.
 const PROBE_SECS: u64 = 5;
 /// How long a handshake through the proxy may take before the run goes direct.
-const HANDSHAKE_SECS: u64 = 15;
+const HANDSHAKE_SECS: u64 = 20;
 /// The gateway the test asks the proxy to reach when the config names none.
 const PROBE_FALLBACK: &str = "162.159.199.2:443";
 
 static CANDIDATE: Mutex<Option<String>> = Mutex::new(None);
+
+// ===== THE PROXY, ASKED MID-SESSION (added) =====
+/// The proxy that passed its test, and the gateway the test asked it to reach. Kept so the
+/// proxy can be asked again later; never logged.
+static IN_USE: Mutex<Option<(String, SocketAddr)>> = Mutex::new(None);
+
+/// Tries, and the time they have in all, once there is a network.
+const ALIVE_TRIES: u32 = 3;
+const ALIVE_SECS: u64 = 10;
+/// How long to wait for a network before the proxy is asked regardless.
+const NETWORK_WAIT_SECS: u64 = 60;
+
+/// Is there a network at all? Asked around the proxy: a small plain request to a public
+/// address, and one byte back. A byte, not a connect - a local relay (the upstream) accepts a
+/// connect before it has dialled anything, so only an answer proves the line is there.
+async fn network_up() -> bool {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for host in ["1.1.1.1:80", "1.0.0.1:80"] {
+        let target: SocketAddr = host.parse().expect("a static address");
+        let ask = async {
+            let mut stream = match crate::upstream::configured() {
+                Some(upstream) => upstream.connect(target).await.ok()?,
+                None => crate::egress::tcp_connect_host(&target.ip().to_string(), target.port())
+                    .await
+                    .ok()?,
+            };
+            stream
+                .write_all(b"HEAD / HTTP/1.0\r\nHost: one.one.one.one\r\n\r\n")
+                .await
+                .ok()?;
+            let mut byte = [0u8; 1];
+            match stream.read(&mut byte).await {
+                Ok(n) if n > 0 => Some(()),
+                _ => None,
+            }
+        };
+        if let Ok(Some(())) = tokio::time::timeout(Duration::from_secs(2), ask).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Asked by handoff.rs when a handshake through the proxy failed after the session had already
+/// been up. False only when the proxy itself is dead: there is a network, and the proxy did not
+/// answer any of ALIVE_TRIES tries inside ALIVE_SECS. Everything else keeps the proxy.
+pub(crate) async fn still_alive() -> bool {
+    let held = IN_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some((raw, target)) = held else {
+        return false;
+    };
+    let Ok(mut proxy) = Upstream::parse(&raw) else {
+        return false;
+    };
+    proxy.outer = crate::upstream::configured().map(Box::new);
+
+    // The count starts only when the phone has a network.
+    let waiting = Instant::now();
+    while !network_up().await {
+        if waiting.elapsed() >= Duration::from_secs(NETWORK_WAIT_SECS) {
+            // Not an answer either way; the proxy is asked anyway so this cannot wait for ever.
+            log::info!("[*] [nway] no sign of a network in {NETWORK_WAIT_SECS}s; asking the handshake proxy anyway");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    let began = Instant::now();
+    let total = Duration::from_secs(ALIVE_SECS);
+    for attempt in 1..=ALIVE_TRIES {
+        let left = total.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let each = left.min(Duration::from_secs(3));
+        if let Ok(Ok(stream)) = tokio::time::timeout(each, proxy.connect(target)).await {
+            drop(stream);
+            log::info!(
+                "[+] [nway] handshake proxy still answers (try {attempt}, {}ms)",
+                began.elapsed().as_millis()
+            );
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(300).min(total.saturating_sub(began.elapsed()))).await;
+    }
+    log::warn!(
+        "[-] [nway] the handshake proxy did not answer {ALIVE_TRIES} tries in {}ms; it is dead",
+        began.elapsed().as_millis()
+    );
+    false
+}
+// ===== END THE PROXY, ASKED MID-SESSION =====
 
 fn hold(value: Option<String>) {
     *CANDIDATE
@@ -114,6 +217,11 @@ pub async fn settle() {
     if from_env.is_some() {
         std::env::remove_var("AETHER_HSHAKE_PROXY");
     }
+    // (added) Set by the launcher on the one hidden rung; read once and taken out.
+    let hidden_rung = std::env::var("AETHER_HSHAKE_RUNG").is_ok_and(|v| v.trim() == "1");
+    if hidden_rung {
+        std::env::remove_var("AETHER_HSHAKE_RUNG");
+    }
     let Some(raw) = take().or(from_env) else {
         return;
     };
@@ -125,6 +233,19 @@ pub async fn settle() {
     if ladder_rung() {
         log::debug!("[nway] the handshake proxy is not used on a ladder rung");
         return;
+    }
+    // (added) The hidden rung: the launcher asks for one more run through the proxy after the
+    // config "as written" did not connect. The config's own gateway is the one that just failed,
+    // so it is put aside for this run and the scan chooses another; everything else is the config's.
+    if hidden_rung {
+        crate::settings::remove("AETHER_PEER");
+        if crate::settings::var("AETHER_SCAN").is_err() {
+            crate::settings::set("AETHER_SCAN", "turbo");
+        }
+        if crate::settings::var("AETHER_IP").is_err() {
+            crate::settings::set("AETHER_IP", "v4");
+        }
+        log::info!("[+] [nway] second run through the handshake proxy; the gateway is chosen by the scan");
     }
     if !usable_scheme(&raw) {
         log::warn!("[-] [nway] the handshake proxy is not a socks5:// or http:// address; ignored");
@@ -161,6 +282,10 @@ pub async fn settle() {
     match verdict {
         Ok(Ok(stream)) => {
             drop(stream);
+            // (added) kept for still_alive(), the mid-session question
+            *IN_USE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((raw.clone(), target));
             crate::settings::set("AETHER_HANDSHAKE_VIA", &raw);
             crate::settings::set("AETHER_HANDSHAKE_PROXY_LIMIT", HANDSHAKE_SECS.to_string());
             log::info!(

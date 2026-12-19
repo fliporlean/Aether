@@ -171,6 +171,9 @@ pub(crate) fn via() -> Option<Via> {
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static JUST_GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static MOVED: AtomicBool = AtomicBool::new(false);
+// (added) True once any handshake of this process has moved onto this line. From then on a
+// failed handshake through the proxy is "mid-session", and the proxy is asked before it is dropped.
+static EVER_MOVED: AtomicBool = AtomicBool::new(false);
 
 /// True once, right after a soft proxy was set aside: the try that just ended failed because of
 /// the proxy, not because of the gateway or the opener, and says nothing about either.
@@ -301,6 +304,7 @@ pub(crate) fn forget() {
     GIVEN_UP.store(false, Ordering::Relaxed); // (added) soft handshake proxy
     JUST_GIVEN_UP.store(false, Ordering::Relaxed); // (added) soft handshake proxy
     MOVED.store(false, Ordering::Relaxed); // (added) soft handshake proxy
+    EVER_MOVED.store(false, Ordering::Relaxed); // (added) soft handshake proxy
     FAILURES.store(0, Ordering::Relaxed);
     BEFORE_THE_MOVE.store(0, Ordering::Relaxed);
     *LAST_BOOTSTRAP.lock() = None;
@@ -1023,7 +1027,23 @@ pub(crate) async fn run(
             }
         }
     };
-    if soft.is_some() && !migrated {
+    // if soft.is_some() && !migrated {
+    // (changed) Mid-session - after a sleep, a network change, a tunnel that ended - a handshake
+    // that did not complete says little about the proxy: the phone may simply have had no network
+    // yet. So the proxy itself is asked (nway_hshake::still_alive: three tries inside ten seconds,
+    // counted once there is a network). One that answers is kept, and the next try goes through
+    // it again, so the exit stays in its country. Only one that does not answer is set aside.
+    // The first connect of a process is unchanged: there the clock alone decides.
+    let kept = soft.is_some()
+        && !migrated
+        && EVER_MOVED.load(Ordering::Relaxed)
+        && crate::nway_hshake::still_alive().await;
+    if kept {
+        log::info!(
+            "[+] [handoff] the handshake through the proxy did not complete, but the proxy answers; it is kept and the next try goes through it"
+        );
+    }
+    if soft.is_some() && !migrated && !kept {
         GIVEN_UP.store(true, Ordering::Relaxed);
         JUST_GIVEN_UP.store(true, Ordering::Relaxed);
         log::warn!(
@@ -1423,6 +1443,7 @@ async fn run_with_bootstrap(
 
     *migrated = true;
     MOVED.store(true, Ordering::Relaxed); // (added) soft handshake proxy: the clock stops here
+    EVER_MOVED.store(true, Ordering::Relaxed); // (added) from here on, a failure is mid-session
     BEFORE_THE_MOVE.store(FAILURES.swap(0, Ordering::Relaxed), Ordering::Relaxed);
     quic::log_or_debug(
         quiet,
