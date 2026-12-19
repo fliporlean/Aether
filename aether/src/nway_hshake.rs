@@ -223,6 +223,11 @@ pub async fn settle() {
         std::env::remove_var("AETHER_HSHAKE_RUNG");
     }
     let Some(raw) = take().or(from_env) else {
+        // (added) Said in so many words, so a progress view that waits to learn whether this
+        // connection has the step does not have to wait out a timer to find that it has not.
+        if !ladder_rung() {
+            log::info!("[+] [nway] no handshake proxy on this connection");
+        }
         return;
     };
 
