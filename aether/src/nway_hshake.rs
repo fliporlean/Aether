@@ -5,6 +5,12 @@
 //! A config may carry one more field beside `aether`:
 //!
 //!     "hshake_proxy": "socks5://user:pass@host:port"      (or http://...)
+//!     "hshake_wait_secs": "35"                             (optional)
+//!
+//! (added) hshake_wait_secs is the whole time the proxy gets on one run, the same
+//! budget the iOS build reads: its test, and the handshake through it until the
+//! connection has moved onto this line. Without it the old times stand (the test
+//! PROBE_SECS, then DEFAULT_HANDSHAKE_SECS for the handshake).
 //!
 //! With it, the HTTP/3 handshake of the tunnel is made through that proxy and
 //! the connection is then moved onto this line (the core's --handshake-via).
@@ -57,11 +63,37 @@ use crate::upstream::Upstream;
 /// How long the proxy has to pass its test.
 const PROBE_SECS: u64 = 5;
 /// How long a handshake through the proxy may take before the run goes direct.
-const HANDSHAKE_SECS: u64 = 20;
+// const HANDSHAKE_SECS: u64 = 20;
+/// (changed) The same twenty seconds, now only when the config names no hshake_wait_secs.
+const DEFAULT_HANDSHAKE_SECS: u64 = 20;
+/// (added) The range a hshake_wait_secs from the config is held to.
+const WAIT_MIN_SECS: u64 = 5;
+const WAIT_MAX_SECS: u64 = 120;
 /// The gateway the test asks the proxy to reach when the config names none.
 const PROBE_FALLBACK: &str = "162.159.199.2:443";
 
 static CANDIDATE: Mutex<Option<String>> = Mutex::new(None);
+/// (added) hshake_wait_secs of the config, when it names one.
+static WAIT: Mutex<Option<u64>> = Mutex::new(None);
+
+/// (added) Reads "35", 35 or 35.0; anything else is not a wait.
+fn wait_from(value: &serde_json::Value) -> Option<u64> {
+    let secs = match value {
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        serde_json::Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return None;
+    }
+    Some((secs.ceil() as u64).clamp(WAIT_MIN_SECS, WAIT_MAX_SECS))
+}
+
+fn take_wait() -> Option<u64> {
+    WAIT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
 
 // ===== THE PROXY, ASKED MID-SESSION (added) =====
 /// The proxy that passed its test, and the gateway the test asked it to reach. Kept so the
@@ -182,7 +214,11 @@ pub fn remember(obj: &serde_json::Map<String, serde_json::Value>) -> usize {
         return 0;
     }
     hold(Some(raw));
-    1
+    // 1
+    // (added) the proxy's whole time, when the config names it
+    let wait = obj.get("hshake_wait_secs").and_then(wait_from);
+    *WAIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = wait;
+    if wait.is_some() { 2 } else { 1 }
 }
 
 /// True when the command line carries a tunnel shape of the module's own, which
@@ -222,6 +258,14 @@ pub async fn settle() {
     if hidden_rung {
         std::env::remove_var("AETHER_HSHAKE_RUNG");
     }
+    // (added) the wait, from the config or (a plaintext app) the environment
+    let wait_env = std::env::var("AETHER_HSHAKE_WAIT_SECS").ok();
+    if wait_env.is_some() {
+        std::env::remove_var("AETHER_HSHAKE_WAIT_SECS");
+    }
+    let wait = take_wait().or_else(|| {
+        wait_env.and_then(|v| wait_from(&serde_json::Value::String(v)))
+    });
     let Some(raw) = take().or(from_env) else {
         // (added) Said in so many words, so a progress view that waits to learn whether this
         // connection has the step does not have to wait out a timer to find that it has not.
@@ -282,8 +326,12 @@ pub async fn settle() {
     proxy.outer = crate::upstream::configured().map(Box::new);
     let target = probe_target();
     let began = Instant::now();
+    // let verdict =
+    //     tokio::time::timeout(Duration::from_secs(PROBE_SECS), proxy.connect(target)).await;
+    // (changed) The test is part of the proxy's time: never longer than the whole wait.
+    let probe_secs = wait.map_or(PROBE_SECS, |w| PROBE_SECS.min(w));
     let verdict =
-        tokio::time::timeout(Duration::from_secs(PROBE_SECS), proxy.connect(target)).await;
+        tokio::time::timeout(Duration::from_secs(probe_secs), proxy.connect(target)).await;
     match verdict {
         Ok(Ok(stream)) => {
             drop(stream);
@@ -292,17 +340,35 @@ pub async fn settle() {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((raw.clone(), target));
             crate::settings::set("AETHER_HANDSHAKE_VIA", &raw);
-            crate::settings::set("AETHER_HANDSHAKE_PROXY_LIMIT", HANDSHAKE_SECS.to_string());
+            // crate::settings::set("AETHER_HANDSHAKE_PROXY_LIMIT", HANDSHAKE_SECS.to_string());
+            // (changed) With hshake_wait_secs, the handshake gets what the test left of it;
+            // without it, the old twenty seconds.
+            let limit = match wait {
+                Some(w) => {
+                    let spent = began.elapsed().as_millis().div_ceil(1000) as u64;
+                    w.saturating_sub(spent).max(1)
+                }
+                None => DEFAULT_HANDSHAKE_SECS,
+            };
+            crate::settings::set("AETHER_HANDSHAKE_PROXY_LIMIT", limit.to_string());
+            // log::info!(
+            //     "[+] [nway] handshake proxy answered in {}ms; the handshake goes through it",
+            //     began.elapsed().as_millis()
+            // );
+            // (changed) The same line, with the limit at the end: the launcher reads it from
+            // here to give the run the time it needs, since it never sees the config itself.
             log::info!(
-                "[+] [nway] handshake proxy answered in {}ms; the handshake goes through it",
-                began.elapsed().as_millis()
+                "[+] [nway] handshake proxy answered in {}ms; the handshake goes through it (limit {}s)",
+                began.elapsed().as_millis(),
+                limit
             );
         }
         Ok(Err(_)) => {
             log::warn!("[-] [nway] the handshake proxy did not pass its test (refused, or no way out); connecting without it");
         }
         Err(_) => {
-            log::warn!("[-] [nway] the handshake proxy did not answer in {PROBE_SECS}s; connecting without it");
+            // log::warn!("[-] [nway] the handshake proxy did not answer in {PROBE_SECS}s; connecting without it");
+            log::warn!("[-] [nway] the handshake proxy did not answer in {probe_secs}s; connecting without it");
         }
     }
 }
