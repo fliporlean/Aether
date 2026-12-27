@@ -191,6 +191,16 @@ fn soft_limit(via: &Via) -> Option<Duration> {
         .filter(|secs| *secs > 0)
         .map(Duration::from_secs)
 }
+
+/// (added) How long the quic handshake and connect-ip may take once the bootstrap tunnel is up.
+/// With a soft proxy that is the proxy's own limit (hshake_wait_secs of the config), since the
+/// clock in run() already ends the whole thing on time; never less than HANDSHAKE_TIMEOUT.
+/// Without one it is HANDSHAKE_TIMEOUT, as before.
+fn quic_timeout() -> Duration {
+    via()
+        .and_then(|via| soft_limit(&via))
+        .map_or(HANDSHAKE_TIMEOUT, |limit| limit.max(HANDSHAKE_TIMEOUT))
+}
 // ===== END SOFT HANDSHAKE PROXY =====
 
 pub(crate) fn enabled_for_hop(outer_hop: bool) -> bool {
@@ -1116,7 +1126,9 @@ async fn run_with_bootstrap(
     let mut dgram_buf = vec![0u8; 65535];
     let mut enc_buf = Vec::with_capacity(datagram);
 
-    let hs_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    // let hs_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    // (changed) the config's own time when the handshake proxy is in play; see quic_timeout.
+    let hs_deadline = Instant::now() + quic_timeout();
     while Instant::now() < hs_deadline && !connect_200 {
         while let Ok((w, _)) = conn.send(&mut tx_out_buf) {
             let ip_pkt = path.wrap(&tx_out_buf[..w]);
